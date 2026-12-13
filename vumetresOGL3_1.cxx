@@ -1,7 +1,25 @@
-// Audio visualizer for the Linux desktop — OpenGL 3.1 version.
+// Audio visualizer for the Linux desktop — OpenGL 3.1 + JACK version.
 //
 // Build:
-//   g++ -std=c++17 -O2 vumetres.cxx -o live_visualizer -lglfw -lGL -lm -lpthread -ldl
+//   g++ -std=c++17 -O2 vumetresOGL3_1.cxx -o vumetres_jack -lglfw -lGL -ljack -lm -lpthread -ldl
+//
+// Usage:
+//   ./vumetres_jack                   follow whatever is playing to the speakers
+//                                     (sources feeding the physical playback ports
+//                                     are auto-connected, including ones that
+//                                     appear later)
+//   ./vumetres_jack --capture         listen to the physical capture ports (mic / line in)
+//   ./vumetres_jack PORT [PORT]       connect the given source ports to left / right,
+//                                     e.g. ./vumetres_jack "Firefox:output_FL" "Firefox:output_FR"
+//   ./vumetres_jack --manual          just create the ports; wire them yourself
+//                                     (qjackctl, Carla, qpwgraph, jack_connect ...)
+//
+// Works with a real JACK server (jackd / jack2) and with PipeWire's JACK layer
+// (run it as `pw-jack ./vumetres_jack` if libjack isn't PipeWire's by default).
+//
+// Audio: the JACK process callback only copies samples into a lock-free ring
+// buffer (no locks, no allocation, no FFT on the real-time thread). The render
+// thread drains the ring each frame and does the RMS / FFT work itself.
 //
 // Rendering uses the OpenGL 3.1 programmable pipeline: a GLSL 1.40 shader pair
 // and one dynamic vertex buffer that is refilled and drawn once per frame.
@@ -13,19 +31,17 @@
 #include <iostream>
 #include <complex>
 #include <atomic>
-#include <mutex>
 #include <string>
 #include <cstring>
 #include <cstddef>
+#include <cerrno>
 #include <algorithm>
 
 #define GLFW_INCLUDE_GLEXT          // pulls in <GL/glext.h> for the PFNGL...PROC types
 #include <GLFW/glfw3.h>
 
-// Define miniaudio implementation ONLY in one source file
-#define MA_NO_JACK
-#define MINIAUDIO_IMPLEMENTATION
-#include "miniaudio.h"
+#include <jack/jack.h>
+#include <jack/ringbuffer.h>
 
 // ============================================================================
 //  OpenGL 2.0+ function loader
@@ -106,14 +122,19 @@ const int WINDOW_HEIGHT = 600;
 const int BUFFER_SIZE   = 512;   // Must be a power of 2 for the FFT
 const int EQ_BANDS      = 32;
 
-// Written by the audio thread, read by the render thread, guarded by g_audioMutex
-std::mutex g_audioMutex;
-float g_waveformBuffer[BUFFER_SIZE] = {};
-float g_fftBands[EQ_BANDS] = {};
+// JACK client state. The ports and ring are set up before jack_activate()
+// and never change afterwards, so the process callback can read them freely.
+jack_client_t*     g_jackClient = nullptr;
+jack_port_t*       g_inL = nullptr;
+jack_port_t*       g_inR = nullptr;
+jack_ringbuffer_t* g_ring = nullptr;          // interleaved stereo float frames
+std::atomic<bool>  g_jackShutdown{false};     // server went away
+std::atomic<bool>  g_graphChanged{false};     // connections changed -> rescan
+std::atomic<unsigned> g_droppedPeriods{0};    // ring full (render thread stalled)
 
-// VU meters: per-channel RMS from the audio thread (lock-free)
-std::atomic<float> g_rmsLeft{0.0f};
-std::atomic<float> g_rmsRight{0.0f};
+// Per-channel RMS for the VU meters, computed on the render thread
+float g_rmsLeft  = 0.0f;
+float g_rmsRight = 0.0f;
 
 // Needle positions (0 = rest, 1 = full scale). Render thread only.
 float g_vuNeedleLeft  = 0.0f;
@@ -147,7 +168,7 @@ Color rainbow(float hue, float alpha = 1.0f) {
 Color scaled(Color c, float k) { return {c.r * k, c.g * k, c.b * k, c.a}; }
 
 // ============================================================================
-//  Audio: FFT + capture callback
+//  Audio: FFT + JACK client
 // ============================================================================
 
 // In-place iterative radix-2 FFT (no allocations, safe for the audio thread)
@@ -174,38 +195,86 @@ void fft(std::complex<float>* x, int N) {
     }
 }
 
-// Called by miniaudio's background thread
-void audioCallback(ma_device* pDevice, void* pOutput, const void* pInput, ma_uint32 frameCount) {
-    (void)pOutput; // Unused in capture-only mode
-    if (pInput == nullptr || frameCount == 0) return;
+// ---- JACK real-time thread: copy samples into the ring, nothing else ----
+static int jackProcess(jack_nframes_t nframes, void*) {
+    const float* L = (const float*)jack_port_get_buffer(g_inL, nframes);
+    const float* R = (const float*)jack_port_get_buffer(g_inR, nframes);
 
-    const float* in = (const float*)pInput;
-    const unsigned int channels = pDevice->capture.channels;
-
-    // 0. Per-channel RMS for the VU meters (before mixing down to mono)
-    float sumL = 0.0f, sumR = 0.0f;
-    for (ma_uint32 i = 0; i < frameCount; ++i) {
-        float l = in[i * channels];
-        float r = (channels > 1) ? in[i * channels + 1] : l;
-        sumL += l * l;
-        sumR += r * r;
+    const size_t frameBytes = 2 * sizeof(float);
+    if (jack_ringbuffer_write_space(g_ring) < nframes * frameBytes) {
+        g_droppedPeriods.fetch_add(1, std::memory_order_relaxed);   // render thread behind
+        return 0;
     }
-    g_rmsLeft.store(std::sqrt(sumL / frameCount));
-    g_rmsRight.store(std::sqrt(sumR / frameCount));
 
-    // 1. Rolling mono history of the most recent BUFFER_SIZE samples, so the
-    //    scope and FFT always see a full window even with small audio periods
+    // Interleave straight into the ring's free space (it may wrap in two parts)
+    jack_ringbuffer_data_t vec[2];
+    jack_ringbuffer_get_write_vector(g_ring, vec);
+    jack_nframes_t done = 0;
+    for (int part = 0; part < 2 && done < nframes; ++part) {
+        float* dst = (float*)vec[part].buf;
+        jack_nframes_t room = (jack_nframes_t)(vec[part].len / frameBytes);
+        jack_nframes_t n = std::min(room, nframes - done);
+        for (jack_nframes_t i = 0; i < n; ++i) {
+            dst[2 * i]     = L[done + i];
+            dst[2 * i + 1] = R[done + i];
+        }
+        done += n;
+        // The ring size is a power of two and every write/read moves by whole
+        // frames, so no frame ever straddles the wrap point.
+    }
+    jack_ringbuffer_write_advance(g_ring, done * frameBytes);
+    return 0;
+}
+
+static void jackShutdown(void*) { g_jackShutdown = true; }
+
+static void jackPortConnect(jack_port_id_t, jack_port_id_t, int, void*) { g_graphChanged = true; }
+
+// ---- Render thread: drain the ring, update RMS, scope history and EQ bands ----
+void pullAudio(float dt, float* wave, float* bands) {
     static float history[BUFFER_SIZE] = {};
-    int n = (int)std::min<ma_uint32>(frameCount, BUFFER_SIZE);
-    std::memmove(history, history + n, (BUFFER_SIZE - n) * sizeof(float));
-    const float* src = in + (frameCount - n) * channels;
-    for (int i = 0; i < n; ++i) {
-        float mono = 0.0f;
-        for (unsigned int c = 0; c < channels; ++c) mono += src[i * channels + c];
-        history[BUFFER_SIZE - n + i] = mono / channels;
+    static float silentFor = 0.0f;
+
+    float chunk[2 * 1024];
+    double sumL = 0.0, sumR = 0.0;
+    size_t total = 0;
+
+    size_t avail;
+    while ((avail = jack_ringbuffer_read_space(g_ring) / (2 * sizeof(float))) > 0) {
+        size_t n = std::min<size_t>(avail, 1024);
+        jack_ringbuffer_read(g_ring, (char*)chunk, n * 2 * sizeof(float));
+
+        for (size_t i = 0; i < n; ++i) {
+            float l = chunk[2 * i], r = chunk[2 * i + 1];
+            sumL += l * l;
+            sumR += r * r;
+        }
+
+        // Rolling mono history of the most recent BUFFER_SIZE samples
+        int keep = (int)std::min<size_t>(n, BUFFER_SIZE);
+        std::memmove(history, history + keep, (BUFFER_SIZE - keep) * sizeof(float));
+        const float* src = chunk + (n - keep) * 2;
+        for (int i = 0; i < keep; ++i)
+            history[BUFFER_SIZE - keep + i] = 0.5f * (src[2 * i] + src[2 * i + 1]);
+
+        total += n;
     }
 
-    // 2. Frequency domain (FFT for the EQ), with a Hann window
+    // 0. RMS for the VU meters. A video frame can land between two JACK periods
+    //    and get no samples; keep the last value then, unless the stream has
+    //    genuinely stopped (transport idle, client disconnected...)
+    if (total > 0) {
+        g_rmsLeft  = (float)std::sqrt(sumL / total);
+        g_rmsRight = (float)std::sqrt(sumR / total);
+        silentFor = 0.0f;
+    } else if ((silentFor += dt) > 0.25f) {
+        g_rmsLeft = g_rmsRight = 0.0f;
+        std::fill(history, history + BUFFER_SIZE, 0.0f);
+    }
+
+    std::memcpy(wave, history, sizeof(history));
+
+    // 1. Frequency domain (FFT for the EQ), with a Hann window
     static std::complex<float> fftBuf[BUFFER_SIZE];
     for (int i = 0; i < BUFFER_SIZE; ++i) {
         float window = 0.5f * (1.0f - std::cos(2.0f * (float)M_PI * i / (BUFFER_SIZE - 1)));
@@ -214,18 +283,151 @@ void audioCallback(ma_device* pDevice, void* pOutput, const void* pInput, ma_uin
     fft(fftBuf, BUFFER_SIZE);
 
     // Group FFT bins into EQ bands
-    float bands[EQ_BANDS];
     const int binsPerBand = (BUFFER_SIZE / 2) / EQ_BANDS;
     for (int b = 0; b < EQ_BANDS; ++b) {
         float sum = 0.0f;
         for (int j = 0; j < binsPerBand; ++j) sum += std::abs(fftBuf[b * binsPerBand + j]);
         bands[b] = std::min(1.0f, (sum / binsPerBand) * 4.0f);   // gain for visual pop, clamp
     }
+}
 
-    // 3. Publish to the render thread
-    std::lock_guard<std::mutex> lock(g_audioMutex);
-    std::memcpy(g_waveformBuffer, history, sizeof(history));
-    std::memcpy(g_fftBands, bands, sizeof(bands));
+// ---- Port wiring ----
+static void connectTo(const char* source, jack_port_t* dest) {
+    int rc = jack_connect(g_jackClient, source, jack_port_name(dest));
+    if (rc == 0)
+        std::cout << "  connected " << source << " -> " << jack_port_name(dest) << "\n";
+    else if (rc != EEXIST)
+        std::cerr << "  could not connect " << source << " -> " << jack_port_name(dest) << "\n";
+}
+
+// Connect everything that feeds the physical playback ports (i.e. what you hear)
+// to our inputs: playback port 1 -> left, playback port 2 -> right.
+static bool followPlayback() {
+    const char** playback = jack_get_ports(g_jackClient, nullptr, JACK_DEFAULT_AUDIO_TYPE,
+                                           JackPortIsPhysical | JackPortIsInput);
+    if (!playback || !playback[0]) {
+        if (playback) jack_free(playback);
+        return false;
+    }
+
+    const std::string ourPrefix = std::string(jack_get_client_name(g_jackClient)) + ":";
+    jack_port_t* ours[2] = { g_inL, g_inR };
+    bool any = false;
+    for (int ch = 0; ch < 2; ++ch) {
+        const char* name = playback[ch] ? playback[ch] : playback[0];  // mono output: mirror
+        jack_port_t* p = jack_port_by_name(g_jackClient, name);
+        if (!p) continue;
+        const char** sources = jack_port_get_all_connections(g_jackClient, p);
+        if (!sources) continue;
+        for (int i = 0; sources[i]; ++i) {
+            if (std::strncmp(sources[i], ourPrefix.c_str(), ourPrefix.size()) == 0) continue;
+            connectTo(sources[i], ours[ch]);
+            any = true;
+        }
+        jack_free(sources);
+    }
+    jack_free(playback);
+    return any;
+}
+
+// Connect the physical capture ports (mic / line in) to our inputs
+static bool connectCapture() {
+    const char** capture = jack_get_ports(g_jackClient, nullptr, JACK_DEFAULT_AUDIO_TYPE,
+                                          JackPortIsPhysical | JackPortIsOutput);
+    if (!capture || !capture[0]) {
+        if (capture) jack_free(capture);
+        return false;
+    }
+    connectTo(capture[0], g_inL);
+    connectTo(capture[1] ? capture[1] : capture[0], g_inR);
+    jack_free(capture);
+    return true;
+}
+
+enum class WiringMode { FollowPlayback, Capture, Explicit, Manual };
+
+static bool startJack(int argc, char** argv, WiringMode& mode) {
+    std::vector<std::string> explicitPorts;
+    mode = WiringMode::FollowPlayback;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--capture")      mode = WiringMode::Capture;
+        else if (a == "--manual")  mode = WiringMode::Manual;
+        else if (a == "-h" || a == "--help") {
+            std::cout << "Usage: " << argv[0] << " [--capture | --manual | SOURCE_PORT [SOURCE_PORT]]\n";
+            std::exit(0);
+        } else explicitPorts.push_back(a);
+    }
+    if (!explicitPorts.empty()) mode = WiringMode::Explicit;
+
+    jack_status_t status;
+    g_jackClient = jack_client_open("vumetres", JackNoStartServer, &status);
+    if (!g_jackClient) {
+        std::cerr << "Could not connect to a JACK server (status 0x" << std::hex << status << std::dec
+                  << "). Is jackd or PipeWire's JACK running? Try: pw-jack " << argv[0] << "\n";
+        return false;
+    }
+    if (status & JackNameNotUnique)
+        std::cout << "JACK client name taken, using '" << jack_get_client_name(g_jackClient) << "'\n";
+
+    g_inL = jack_port_register(g_jackClient, "in_L", JACK_DEFAULT_AUDIO_TYPE, JackPortIsInput, 0);
+    g_inR = jack_port_register(g_jackClient, "in_R", JACK_DEFAULT_AUDIO_TYPE, JackPortIsInput, 0);
+    if (!g_inL || !g_inR) {
+        std::cerr << "Could not register JACK input ports.\n";
+        return false;
+    }
+
+    // ~0.35 s of stereo audio at 48 kHz: plenty of slack for a slow video frame.
+    // jack_ringbuffer_create rounds up to a power of two, a multiple of 8 bytes.
+    g_ring = jack_ringbuffer_create(16384 * 2 * sizeof(float));
+    if (!g_ring) {
+        std::cerr << "Could not allocate the audio ring buffer.\n";
+        return false;
+    }
+    jack_ringbuffer_mlock(g_ring);   // keep it out of swap: the RT thread touches it
+
+    jack_set_process_callback(g_jackClient, jackProcess, nullptr);
+    jack_set_port_connect_callback(g_jackClient, jackPortConnect, nullptr);
+    jack_on_shutdown(g_jackClient, jackShutdown, nullptr);
+
+    if (jack_activate(g_jackClient) != 0) {
+        std::cerr << "Could not activate the JACK client.\n";
+        return false;
+    }
+    std::cout << "JACK client '" << jack_get_client_name(g_jackClient) << "' running at "
+              << jack_get_sample_rate(g_jackClient) << " Hz, "
+              << jack_get_buffer_size(g_jackClient) << " frames/period\n";
+
+    // Ports can only be connected once the client is active
+    switch (mode) {
+        case WiringMode::Explicit:
+            connectTo(explicitPorts[0].c_str(), g_inL);
+            connectTo((explicitPorts.size() > 1 ? explicitPorts[1] : explicitPorts[0]).c_str(), g_inR);
+            break;
+        case WiringMode::Capture:
+            if (!connectCapture()) std::cout << "No physical capture ports found.\n";
+            break;
+        case WiringMode::FollowPlayback:
+            if (!followPlayback())
+                std::cout << "Nothing is playing to the speakers yet; will connect to new "
+                             "sources as they appear.\n";
+            break;
+        case WiringMode::Manual:
+            std::cout << "Manual mode: connect sources to " << jack_port_name(g_inL)
+                      << " and " << jack_port_name(g_inR) << " yourself.\n";
+            break;
+    }
+    g_graphChanged = false;   // our own connects fired the callback; nothing new
+    return true;
+}
+
+static void stopJack() {
+    if (g_jackClient) {
+        if (!g_jackShutdown) jack_deactivate(g_jackClient);
+        jack_client_close(g_jackClient);
+        g_jackClient = nullptr;
+    }
+    if (g_ring) { jack_ringbuffer_free(g_ring); g_ring = nullptr; }
 }
 
 // ============================================================================
@@ -453,8 +655,8 @@ void updateVUMeters(float dt) {
         float tau = (target > needle) ? 0.06f : 0.18f;   // seconds
         needle += (target - needle) * (1.0f - std::exp(-dt / tau));
     };
-    step(g_vuNeedleLeft,  rmsToDial(g_rmsLeft.load()));
-    step(g_vuNeedleRight, rmsToDial(g_rmsRight.load()));
+    step(g_vuNeedleLeft,  rmsToDial(g_rmsLeft));
+    step(g_vuNeedleRight, rmsToDial(g_rmsRight));
 }
 
 // One analogue-style meter. (cx, bottom) is the centre-bottom of the face.
@@ -531,82 +733,29 @@ void drawVUMeters(Renderer& r) {
 // ============================================================================
 //  main
 // ============================================================================
-int main() {
-    // ---- 1. Find the desktop audio monitor ----
-    ma_context context;
-    if (ma_context_init(NULL, 0, NULL, &context) != MA_SUCCESS) {
-        std::cerr << "Failed to initialize miniaudio context.\n";
+int main(int argc, char** argv) {
+    // ---- 1. JACK client ----
+    WiringMode mode;
+    if (!startJack(argc, argv, mode)) {
+        stopJack();
         return -1;
     }
 
-    ma_device_info* pCaptureDeviceInfos;
-    ma_uint32 captureDeviceCount;
-    if (ma_context_get_devices(&context, NULL, NULL, &pCaptureDeviceInfos, &captureDeviceCount) != MA_SUCCESS) {
-        std::cerr << "Failed to retrieve audio devices.\n";
-        ma_context_uninit(&context);
-        return -1;
-    }
-
-    ma_device_id* pSelectedDeviceID = NULL;
-    std::cout << "Available Capture Devices:\n";
-    for (ma_uint32 i = 0; i < captureDeviceCount; ++i) {
-        std::string deviceName(pCaptureDeviceInfos[i].name);
-        std::cout << " [" << i << "] " << deviceName << "\n";
-
-        // Linux monitors usually contain "monitor", "Monitor", or "Loopback"
-        if (deviceName.find("monitor")  != std::string::npos ||
-            deviceName.find("Monitor")  != std::string::npos ||
-            deviceName.find("Loopback") != std::string::npos) {
-            pSelectedDeviceID = &pCaptureDeviceInfos[i].id;
-            std::cout << "   --> Found and auto-selected desktop monitor!\n";
-            break;
-        }
-    }
-
-    // ---- 2. Start audio capture ----
-    ma_device_config deviceConfig = ma_device_config_init(ma_device_type_capture);
-    deviceConfig.capture.format   = ma_format_f32;
-    deviceConfig.capture.channels = 2;
-    deviceConfig.sampleRate       = 44100;
-    deviceConfig.dataCallback     = audioCallback;
-
-    if (pSelectedDeviceID != NULL) {
-        deviceConfig.capture.pDeviceID = pSelectedDeviceID;
-    } else {
-        std::cout << "No system monitor detected. Falling back to default microphone.\n";
-    }
-
-    ma_device device;
-    if (ma_device_init(&context, &deviceConfig, &device) != MA_SUCCESS) {
-        std::cerr << "Failed to open audio device.\n";
-        ma_context_uninit(&context);
-        return -1;
-    }
-
-    if (ma_device_start(&device) != MA_SUCCESS) {
-        std::cerr << "Failed to start audio listening engine.\n";
-        ma_device_uninit(&device);
-        ma_context_uninit(&context);
-        return -1;
-    }
-
-    // ---- 3. Window + OpenGL 3.1 context ----
+    // ---- 2. Window + OpenGL 3.1 context ----
     if (!glfwInit()) {
         std::cerr << "Failed to initialize GLFW.\n";
-        ma_device_uninit(&device);
-        ma_context_uninit(&context);
+        stopJack();
         return -1;
     }
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 1);
     glfwWindowHint(GLFW_SAMPLES, 4);   // 4x MSAA for smooth lines and arcs
 
-    GLFWwindow* window = glfwCreateWindow(WINDOW_WIDTH, WINDOW_HEIGHT, "Auto-Routed Audio Visualizer", NULL, NULL);
+    GLFWwindow* window = glfwCreateWindow(WINDOW_WIDTH, WINDOW_HEIGHT, "JACK Audio Visualizer", NULL, NULL);
     if (!window) {
         std::cerr << "Failed to create an OpenGL 3.1 window.\n";
         glfwTerminate();
-        ma_device_uninit(&device);
-        ma_context_uninit(&context);
+        stopJack();
         return -1;
     }
     glfwMakeContextCurrent(window);
@@ -617,8 +766,7 @@ int main() {
         std::cerr << "OpenGL 3.1 setup failed.\n";
         glfwDestroyWindow(window);
         glfwTerminate();
-        ma_device_uninit(&device);
-        ma_context_uninit(&context);
+        stopJack();
         return -1;
     }
     std::cout << "OpenGL " << glGetString(GL_VERSION) << " on " << glGetString(GL_RENDERER) << "\n";
@@ -626,29 +774,40 @@ int main() {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    // ---- 4. Main loop ----
+    // ---- 3. Main loop ----
     float wave[BUFFER_SIZE];
     float bands[EQ_BANDS];
     double lastTime = glfwGetTime();
+    double lastRescan = 0.0;
 
     while (!glfwWindowShouldClose(window)) {
+        if (g_jackShutdown) {
+            std::cerr << "JACK server shut down; exiting.\n";
+            break;
+        }
+
         double now = glfwGetTime();
         float dt = (float)(now - lastTime);
         lastTime = now;
 
+        // New player started, or routing changed: pick up new speaker sources.
+        // Throttled so a burst of connection events causes a single rescan.
+        if (mode == WiringMode::FollowPlayback && g_graphChanged && now - lastRescan > 0.3) {
+            g_graphChanged = false;
+            lastRescan = now;
+            followPlayback();
+        }
+
+        // Always drain the ring, even when minimised, so it never backs up
+        pullAudio(dt, wave, bands);
+        updateVUMeters(dt);
+
         glfwGetFramebufferSize(window, &g_fbWidth, &g_fbHeight);
         if (g_fbWidth == 0 || g_fbHeight == 0) {   // minimised
-            glfwPollEvents();
+            glfwWaitEventsTimeout(0.05);
             continue;
         }
         glViewport(0, 0, g_fbWidth, g_fbHeight);
-
-        {   // Snapshot the audio data so the audio thread is never blocked for long
-            std::lock_guard<std::mutex> lock(g_audioMutex);
-            std::memcpy(wave, g_waveformBuffer, sizeof(wave));
-            std::memcpy(bands, g_fftBands, sizeof(bands));
-        }
-        updateVUMeters(dt);
 
         glClearColor(0.04f, 0.04f, 0.06f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
@@ -666,7 +825,6 @@ int main() {
     renderer.shutdown();
     glfwDestroyWindow(window);
     glfwTerminate();
-    ma_device_uninit(&device);
-    ma_context_uninit(&context);
+    stopJack();
     return 0;
 }
