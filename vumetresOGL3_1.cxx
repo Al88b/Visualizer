@@ -602,7 +602,8 @@ void drawOscilloscope(Renderer& r, const float* wave) {
     for (int i = 0; i < BUFFER_SIZE; ++i) {
         float t = (float)i / (BUFFER_SIZE - 1);
         float x = -1.0f + 2.0f * t;
-        float y = wave[i] * 0.45f + 0.5f;
+        const float WAVE_GAIN = 3.0f;
+        float y = std::clamp (wave[i] * WAVE_GAIN, -1.0f, 1.0f) * 0.45f + 0.5f;
         Color c = rainbow(t);
         if (i > 0) r.line(prevX, prevY, x, y, 3.0f, prevC, c);
         prevX = x; prevY = y; prevC = c;
@@ -632,7 +633,7 @@ void drawEQGraph(Renderer& r, const float* bands) {
 // Scale runs from -20 VU to +3 VU. 0 VU is aligned to VU_REF_DBFS.
 const float VU_MIN = -20.0f;
 const float VU_MAX = 3.0f;
-const float VU_REF_DBFS = -9.0f;
+const float VU_REF_DBFS = -20.0f;
 const float VU_SWEEP = 0.8f;   // half-sweep of the needle in radians (~46 degrees)
 
 // Classic VU dials are linear in *amplitude*, not dB, which is why the low end
